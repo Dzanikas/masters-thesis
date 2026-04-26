@@ -1,0 +1,1556 @@
+---
+title: 'Staggered DiD Analysis: Hydrogen Policies'
+author: "Kamil Matusiewicz"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 2
+    latex_engine: xelatex
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+header-includes:
+  - \usepackage{geometry}
+  - \geometry{margin=1in}
+  - \usepackage{longtable}
+  - \usepackage{booktabs}
+---
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.align = 'center',
+  fig.width = 6.5,
+  fig.height = 4.5,
+  out.width = "\\linewidth",
+  tidy = TRUE,
+  tidy.opts = list(width.cutoff = 70)
+)
+```
+
+## 1. Setup
+```{r load-packages}
+setwd("C:\\Users\\kamil\\Documents\\Master's Thesis\\Data")
+
+rm(list = ls())
+
+# Load packages
+library(tidyverse)
+library(jsonlite)
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(did)
+library(lubridate)
+library(ggplot2)
+library(kableExtra)
+library(webshot2)
+```
+
+```{r load-data}
+# Load data
+df_policies <- read_csv("hydrogen_policies_2025.csv")
+df_int_agr <- read_excel("Hydrogen International Agreements.xlsx")
+df_gdp_per_capita <- read_csv(
+  "gdp-per-capita-maddison-project-database.csv",
+  col_select = c(Entity, Code, Year, `GDP per capita`),
+  show_col_types = FALSE
+)
+```
+
+```{r standardize-names}
+# Standardize country names
+country_name_mapping <- c(
+  "Brunei Darussalam" = "Brunei",
+  "Cabo Verde" = "Cape Verde",
+  "Chinese Taipei" = "Taiwan",
+  "Côte d'Ivoire" = "Cote d'Ivoire",
+  "Democratic People's Republic of Korea" = "North Korea",
+  "Korea" = "South Korea",
+  "Timor-Leste" = "East Timor",
+  "Lao People's Democratic Republic" = "Laos",
+  "Democratic Republic of the Congo" = "Democratic Republic of Congo",
+  "People's Republic of China" = "China",
+  "Plurinational State of Bolivia" = "Bolivia",
+  "Republic of Moldova" = "Moldova",
+  "Russian Federation" = "Russia",
+  "Slovak Republic" = "Slovakia",
+  "Viet Nam" = "Vietnam",
+  "Czech Republic" = "Czechia",
+  "Egypt, Arab Rep." = "Egypt",
+  "Iran, Islamic Rep." = "Iran",
+  "Yemen, Rep." = "Yemen",
+  "Bahamas, The" = "Bahamas",
+  "Gambia, The" = "Gambia",
+  "Venezuela, RB" = "Venezuela",
+  "Korea, Rep." = "South Korea",
+  "Korea, Dem. People's Rep." = "North Korea",
+  "Congo, Dem. Rep." = "Democratic Republic of Congo",
+  "Congo, Rep." = "Congo",
+  "Micronesia, Fed. Sts." = "Micronesia",
+  "Somalia, Fed. Rep." = "Somalia",
+  "Lao PDR" = "Laos",
+  "Kyrgyz Republic" = "Kyrgyzstan",
+  "Hong Kong SAR, China" = "Hong Kong",
+  "Macao SAR, China" = "Macao",
+  "Syrian Arab Republic" = "Syria",
+  "Turkiye" = "Turkey",
+  "West Bank and Gaza" = "Palestine",
+  "Puerto Rico (US)" = "Puerto Rico",
+  "St. Kitts and Nevis" = "Saint Kitts and Nevis",
+  "St. Lucia" = "Saint Lucia",
+  "St. Vincent and the Grenadines" = "Saint Vincent and the Grenadines",
+  "St. Martin (French part)" = "Saint Martin (French part)",
+  "Virgin Islands (U.S.)" = "United States Virgin Islands"
+)
+
+standardize_country_names <- function(df, country_col = "country") {
+  df %>%
+    mutate(
+      !!country_col := ifelse(
+        !!sym(country_col) %in% names(country_name_mapping),
+        country_name_mapping[!!sym(country_col)],
+        !!sym(country_col)
+      )
+    )
+}
+
+df_int_agr <- df_int_agr %>%
+  standardize_country_names()
+
+MIN_YEAR <- 2014
+MAX_YEAR <- 2024
+```
+
+```{r prepare-gdp-control}
+#############################################
+# PREPARE GDP CONTROL — FROZEN AT 2014
+#############################################
+
+# Lock GDP values to the observation nearest to MIN_YEAR (2014)
+# to avoid post-treatment bias from time-varying GDP
+df_gdp_clean <- df_gdp_per_capita %>%
+  select(Entity, Year, `GDP per capita`) %>%
+  rename(country = Entity, year = Year, gdp_per_capita = `GDP per capita`) %>%
+  filter(!is.na(gdp_per_capita)) %>%
+  group_by(country) %>%
+  arrange(abs(year - MIN_YEAR), year) %>%
+  slice(1) %>%
+  ungroup() %>%
+  select(-year) %>%
+  standardize_country_names()
+```
+
+## 2. Parse Data
+```{r parse-policies}
+#############################################
+# 2.1 PARSE POLICIES DATA
+#############################################
+df_policies <- df_policies %>%
+  mutate(
+    countries = map(countries, ~fromJSON(.x)),
+    states = map(states, ~fromJSON(.x)),
+    technologies = map(technologies, ~fromJSON(.x)),
+    tags = map(tags, ~fromJSON(.x)),
+    policyType = map(policyType, ~fromJSON(.x))
+  )
+
+df_policies <- df_policies %>%
+  mutate(
+    country = map_chr(countries, ~.x$name[1])
+  ) %>%
+  filter(country != "European Union") %>%
+  standardize_country_names()
+```
+
+```{r create-panel-data}
+#############################################
+# 2.2 CREATE PANEL DATA WITH CUMULATIVE POLICIES
+#############################################
+
+# Count policies per country per year
+df_policies_count <- df_policies %>%
+  count(country, year, name = "policies_that_year")
+
+# Get countries from international agreements
+all_countries <- df_int_agr %>%
+  distinct(country) %>%
+  pull(country)
+
+# Create cumulative count in LONG FORMAT
+df_policies_panel <- df_policies_count %>%
+  # Get the minimum year across all policies
+  summarise(min_policy_year = min(year)) %>%
+  pull(min_policy_year) %>%
+  # Create complete panel from earliest policy year to MAX_YEAR
+  {expand_grid(
+    country = all_countries,
+    year = .:MAX_YEAR  # From minimum year in data to MAX_YEAR
+  )} %>%
+  # Join with policy counts
+  left_join(df_policies_count, by = c("country", "year")) %>%
+  # Fill missing values with 0
+  mutate(policies_that_year = replace_na(policies_that_year, 0)) %>%
+  # Calculate cumulative sum for each country
+  group_by(country) %>%
+  arrange(year) %>%
+  mutate(cumulative_policies = cumsum(policies_that_year)) %>%
+  ungroup() %>%
+  # Filter to analysis window (but keep cumulative counts that include pre-2014)
+  filter(year >= MIN_YEAR & year <= MAX_YEAR)
+```
+
+```{r prepare-treatment-data}
+#############################################
+# 2.3 PREPARE TREATMENT DATA
+#############################################
+
+# Clean international agreement data
+df_int_agr_clean <- df_int_agr %>%
+  select(country, `EU?`, `int_agreement?`, agreement_year) %>%
+  rename(
+    eu_member = `EU?`,
+    has_agreement = `int_agreement?`,
+    treatment_year = agreement_year
+  ) %>%
+  mutate(
+    treatment_year       = as.numeric(treatment_year),
+    original_treat_year  = treatment_year,
+    # Recode treatments outside window as never-treated
+    ever_treated = ifelse(has_agreement == "yes" &
+                            !is.na(treatment_year) &
+                            treatment_year >= MIN_YEAR &
+                            treatment_year <= MAX_YEAR, 1, 0),
+    # Set treatment_year to 0 for never-treated
+    treatment_year       = ifelse(ever_treated == 1, treatment_year, 0)
+  )
+```
+
+```{r merge-data}
+#############################################
+# 2.4 MERGE ALL DATA
+#############################################
+
+df_final <- df_int_agr_clean %>%
+  crossing(year = MIN_YEAR:MAX_YEAR) %>%
+  left_join(df_policies_panel, by = c("country", "year")) %>%
+  left_join(df_gdp_clean, by = "country") %>%
+  mutate(
+    rel_year = ifelse(ever_treated == 1 & treatment_year > 0,
+                      year - treatment_year, NA),
+    post_treatment = ifelse(ever_treated == 1 & year >= treatment_year & treatment_year > 0,
+                            1, 0),
+    log_gdp_per_capita = log(gdp_per_capita),
+    country_id = as.integer(factor(country, levels = sort(unique(df_int_agr_clean$country))))
+  )
+```
+
+## 3. Validation & Diagnostics
+```{r validation}
+#############################################
+# 3.1 DATA VALIDATION & DIAGNOSTICS
+#############################################
+
+# ---- Basic Data Structure ----
+data_structure <- data.frame(
+  Metric = c("Time range", "Total countries", "Total observations", "Expected observations"),
+  Value = c(
+    paste(min(df_final$year), "to", max(df_final$year)),
+    n_distinct(df_final$country),
+    nrow(df_final),
+    n_distinct(df_final$country) * (MAX_YEAR - MIN_YEAR + 1)
+  )
+)
+
+# ---- Panel Balance Check ----
+panel_check <- df_final %>%
+  count(country) %>%
+  pull(n) %>%
+  unique()
+
+panel_status <- if (length(panel_check) == 1) {
+  paste("✓ Panel is balanced (", panel_check, "observations per country)")
+} else {
+  "⚠️ WARNING: Panel is unbalanced"
+}
+
+# ---- Treatment Status ----
+treatment_summary <- df_final %>%
+  distinct(country, ever_treated) %>%
+  count(ever_treated) %>%
+  mutate(
+    status  = ifelse(ever_treated == 1, "Treated", "Never-treated"),
+    percent = n / sum(n) * 100
+  ) %>%
+  select(status, n, percent)
+
+n_never_treated <- treatment_summary %>%
+  filter(status == "Never-treated") %>%
+  pull(n)
+
+# ---- Treatment Timing ----
+treatment_groups <- unique(df_final$treatment_year[df_final$treatment_year > 0])
+
+treatment_timing <- df_final %>%
+  filter(ever_treated == 1) %>%
+  distinct(country, treatment_year) %>%
+  count(treatment_year, name = "n_countries") %>%
+  mutate(
+    years_of_followup = MAX_YEAR - treatment_year,
+    percent           = n_countries / sum(n_countries) * 100
+  ) %>%
+  arrange(treatment_year)
+
+# ---- Treatments outside window check ----
+n_outside_window <- df_int_agr_clean %>%
+  filter(has_agreement == "yes",
+         !is.na(original_treat_year),
+         original_treat_year > MAX_YEAR | original_treat_year < MIN_YEAR) %>%
+  nrow()
+
+# ---- Missing Data ----
+missing_summary <- df_final %>%
+  summarise(
+    total_obs            = n(),
+    pct_missing_policies = mean(is.na(cumulative_policies)) * 100
+  )
+
+# ---- EU Membership by Treatment Status ----
+eu_by_treatment <- df_final %>%
+  distinct(country, ever_treated, eu_member) %>%
+  mutate(
+    Treatment = ifelse(ever_treated == 1, "Treated", "Never-treated"),
+    EU        = ifelse(eu_member == "yes", "EU Member", "Non-EU")
+  ) %>%
+  count(Treatment, EU) %>%
+  group_by(Treatment) %>%
+  mutate(
+    Total   = sum(n),
+    Percent = n / Total * 100
+  ) %>%
+  ungroup() %>%
+  arrange(Treatment, EU)
+
+# ---- GDP Missing Data ----
+gdp_missing_summary <- df_final %>%
+  distinct(country, ever_treated, log_gdp_per_capita) %>%
+  mutate(
+    Treatment   = ifelse(ever_treated == 1, "Treated", "Never-treated"),
+    Missing_GDP = is.na(log_gdp_per_capita)
+  ) %>%
+  group_by(Treatment) %>%
+  summarise(
+    N_total       = n(),
+    N_missing_GDP = sum(Missing_GDP),
+    Pct_missing   = mean(Missing_GDP) * 100,
+    .groups = "drop"
+  )
+
+gdp_dropped_countries <- df_final %>%
+  distinct(country, ever_treated, log_gdp_per_capita) %>%
+  filter(is.na(log_gdp_per_capita)) %>%
+  mutate(Treatment = ifelse(ever_treated == 1, "Treated", "Never-treated")) %>%
+  select(Country = country, Treatment) %>%
+  arrange(Treatment, Country)
+
+n_gdp_dropped <- nrow(gdp_dropped_countries)
+
+# ---- Final Validation Summary ----
+validation_checks <- data.frame(
+  Check = c(
+    "Panel balanced",
+    "Control group present",
+    "No treatments outside window",
+    "All countries have data",
+    "GDP covariate available"
+  ),
+  Status = c(
+    ifelse(length(panel_check) == 1,  "✓ PASS", "✗ FAIL"),
+    ifelse(n_never_treated > 0,        "✓ PASS", "✗ FAIL"),
+    ifelse(n_outside_window == 0,      "✓ PASS",
+           paste("⚠ WARNING:", n_outside_window, "agreements outside window")),
+    ifelse(nrow(df_final) == n_distinct(df_final$country) * (MAX_YEAR - MIN_YEAR + 1),
+           "✓ PASS", "✗ FAIL"),
+    ifelse(n_gdp_dropped == 0, "✓ PASS",
+           paste("⚠ WARNING:", n_gdp_dropped, "countries dropped (missing GDP)"))
+  )
+)
+```
+
+```{r display-diagnostics, results='asis'}
+data_structure %>%
+  kable(col.names = c("", "")) %>%
+  kable_styling(bootstrap_options = "striped", 
+              full_width = FALSE,
+              latex_options = c("hold_position", "scale_down"))
+
+treatment_summary %>%
+  kable(digits = 1,
+        col.names = c("Status", "N", "Percent (%)"),
+        align = c('l', 'r', 'r')) %>%
+  kable_styling(bootstrap_options = "striped", 
+              full_width = FALSE,
+              latex_options = c("hold_position", "scale_down"))
+
+treatment_timing %>%
+  kable(digits = 1,
+        col.names = c("Treatment Year", "N Countries", "Years of Follow-up", "Percent (%)"),
+        align = c('r', 'r', 'r', 'r')) %>%
+  kable_styling(bootstrap_options = "striped", 
+              full_width = FALSE,
+              latex_options = c("hold_position", "scale_down"))
+
+missing_summary %>%
+  kable(digits = 1,
+        col.names = c("Total Obs", "Missing Policies (%)")) %>%
+  kable_styling(bootstrap_options = "striped",
+              full_width = FALSE,
+              latex_options = c("hold_position", "scale_down"))
+
+validation_checks %>%
+  kable(align = c('l', 'c')) %>%
+  kable_styling(bootstrap_options = "striped",
+              full_width = FALSE,
+              latex_options = c("hold_position", "scale_down"))
+
+eu_by_treatment %>%
+  kable(digits = 1,
+        col.names = c("Treatment Status", "EU Status", "N", "Total in Group", "Percent (%)"),
+        align = c('l', 'l', 'r', 'r', 'r'),
+        caption = "EU Membership by Treatment Status") %>%
+  kable_styling(bootstrap_options = "striped",
+                full_width = FALSE,
+                latex_options = c("hold_position", "scale_down")) %>%
+  footnote(general = "Shows whether EU membership is balanced across treated and never-treated groups.",
+           general_title = "Note:",
+           footnote_as_chunk = TRUE)
+
+gdp_missing_summary %>%
+  kable(digits = 1,
+        col.names = c("Treatment Status", "N Countries", "N Missing GDP", "Missing (%)"),
+        align = c('l', 'r', 'r', 'r'),
+        caption = "GDP Data Availability by Treatment Status") %>%
+  kable_styling(bootstrap_options = "striped",
+                full_width = FALSE,
+                latex_options = c("hold_position", "scale_down")) %>%
+  footnote(general = "Countries missing GDP (2014-frozen) are excluded from the Section 4.3 GDP model.",
+           general_title = "Note:",
+           footnote_as_chunk = TRUE)
+
+if (n_gdp_dropped > 0) {
+  gdp_dropped_countries %>%
+    kable(align = c('l', 'l'),
+          caption = paste0("Countries Dropped from GDP Model (N = ", n_gdp_dropped, ")")) %>%
+    kable_styling(bootstrap_options = "striped",
+                  full_width = FALSE,
+                  latex_options = c("hold_position", "scale_down"))
+}
+```
+
+## 4. Descriptive Statistics
+
+### 4.1 Policy Trends by Treatment Group
+```{r desc-policy-trends}
+desc_trends <- df_final %>%
+  group_by(
+    year,
+    `Treatment Group` = ifelse(ever_treated == 1, "Treated", "Never-treated")
+  ) %>%
+  summarise(
+    N    = n_distinct(country),
+    Mean = mean(cumulative_policies, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+plot_desc_trends <- ggplot(
+    desc_trends,
+    aes(x = year, y = Mean, color = `Treatment Group`, group = `Treatment Group`)
+  ) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2.5) +
+  labs(
+    title = "Mean Cumulative Hydrogen Policies by Treatment Group",
+    x     = "Year",
+    y     = "Mean Cumulative Policies",
+    color = NULL
+  ) +
+  scale_x_continuous(breaks = MIN_YEAR:MAX_YEAR) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+```{r display-desc-trends-table, results='asis'}
+n_treated_desc      <- desc_trends %>%
+  filter(`Treatment Group` == "Treated", year == MIN_YEAR) %>% pull(N)
+n_control_desc      <- desc_trends %>%
+  filter(`Treatment Group` == "Never-treated", year == MIN_YEAR) %>% pull(N)
+
+desc_trends %>%
+  select(year, `Treatment Group`, Mean) %>%
+  pivot_wider(names_from = year, values_from = Mean) %>%
+  kable(digits = 2,
+        caption = "Mean Cumulative Hydrogen Policies by Year and Treatment Group") %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"),
+                font_size = 10,
+                full_width = FALSE,
+                latex_options = c("hold_position", "scale_down")) %>%
+  footnote(
+    general = paste0(
+      "N = ", n_treated_desc, " treated countries; ",
+      "N = ", n_control_desc, " never-treated countries. ",
+      "Values are mean cumulative policy counts per country within each group."
+    ),
+    general_title = "Note:",
+    footnote_as_chunk = TRUE
+  )
+```
+
+```{r plot-desc-trends, fig.cap="Mean Cumulative Hydrogen Policies by Treatment Group"}
+plot_desc_trends
+```
+
+### 4.2 Top 10 Countries by Policy Count
+```{r desc-top10, results='asis'}
+top10_countries <- df_final %>%
+  filter(year == MAX_YEAR) %>%
+  arrange(desc(cumulative_policies)) %>%
+  slice_head(n = 10) %>%
+  pull(country)
+
+top10_panel <- df_final %>%
+  filter(country %in% top10_countries) %>%
+  mutate(Treatment = ifelse(ever_treated == 1, "Treated", "Never-treated")) %>%
+  select(country, Treatment, year, cumulative_policies) %>%
+  pivot_wider(names_from = year, values_from = cumulative_policies) %>%
+  arrange(match(country, top10_countries)) %>%
+  rename(Country = country)
+
+top10_panel %>%
+  kable(digits = 0,
+        align  = c("l", "l", rep("r", MAX_YEAR - MIN_YEAR + 1)),
+        caption = paste0(
+          "Top 10 Countries by Cumulative Hydrogen Policies (",
+          MIN_YEAR, "\u2013", MAX_YEAR, ")"
+        )) %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"),
+                font_size = 10,
+                full_width = FALSE,
+                latex_options = c("hold_position", "scale_down")) %>%
+  footnote(
+    general = paste0(
+      "Countries ranked by cumulative policy count as of ", MAX_YEAR, ". ",
+      "Values show the stock of cumulative hydrogen policies per country for each year."
+    ),
+    general_title = "Note:",
+    footnote_as_chunk = TRUE
+  )
+```
+
+## 5. Analysis
+
+### 5.1 Unconditional Specification
+```{r prepare-did, results='hide'}
+#############################################
+# 5. STAGGERED DiD ANALYSIS - CALLAWAY & SANT'ANNA
+#############################################
+
+# PREPARE DATA FOR DID
+df_did <- df_final %>%
+  mutate(
+    treat             = post_treatment,
+    group             = treatment_year,
+    eu_member_numeric = ifelse(eu_member == "yes", 1, 0)
+  ) %>%
+  select(country, country_id, year, cumulative_policies, treat, group,
+         ever_treated, eu_member_numeric, log_gdp_per_capita)
+
+# Verify treatment coding (sample only)
+treatment_verification <- df_did %>%
+  filter(ever_treated == 1) %>%
+  group_by(country) %>%
+  summarise(
+    treatment_year = unique(group),
+    first_treat_year = min(year[treat == 1]),
+    n_treated_periods = sum(treat)
+  ) %>%
+  head(10) %>%
+  print()
+```
+
+```{r estimate-att, results='hide'}
+#############################################
+# 5.1 ESTIMATE ATT USING CALLAWAY & SANT'ANNA
+#############################################
+
+# Basic CS estimator
+set.seed(42)
+cs_results <- att_gt(
+  yname = "cumulative_policies",       # Outcome variable
+  tname = "year",                      # Time variable
+  idname = "country_id",               # Unit ID variable
+  gname = "group",                     # Treatment cohort variable
+  data = df_did,                       # Dataset
+  control_group = "nevertreated",      # Use never-treated as control
+  anticipation = 0,                    # No anticipation effects
+  weightsname = NULL,                  # No weights
+  alp = 0.05,                          # 95% confidence intervals
+  bstrap = TRUE,                       # Bootstrap for inference
+  biters = 1000,                       # Number of bootstrap iterations
+  clustervars = NULL,                  # No clustering (beyond unit-level)
+  cband = TRUE,                        # Uniform confidence bands
+  print_details = FALSE                # Print progress
+)
+
+# Simple aggregation
+overall_att <- aggte(cs_results, type = "simple")
+
+# Event study
+event_study <- aggte(cs_results, type = "dynamic")
+
+# Group-level aggregation
+group_att <- aggte(cs_results, type = "group")
+
+# Calendar-time aggregation
+calendar_att <- aggte(cs_results, type = "calendar")
+```
+
+#### 5.1.1 Group-Time Average Treatment Effects
+```{r display-group-time-att, results='asis'}
+# Extract group-time ATTs
+gt_results <- data.frame(
+  Group = cs_results$group,
+  Time = cs_results$t,
+  ATT = cs_results$att,
+  SE = cs_results$se,
+  Lower_CI = cs_results$att - cs_results$c * cs_results$se,
+  Upper_CI = cs_results$att + cs_results$c * cs_results$se
+) %>%
+  mutate(
+    Significant = ifelse(sign(Lower_CI) == sign(Upper_CI), "*", "")
+  ) %>%
+  arrange(Group, Time)
+
+# Display table
+gt_results %>%
+  mutate(
+    `ATT (SE)` = sprintf("%.4f (%.4f)%s", ATT, SE, Significant),
+    `95% Conf. Band` = sprintf("[%.4f, %.4f]", Lower_CI, Upper_CI)
+  ) %>%
+  select(Group, Time, `ATT (SE)`, `95% Conf. Band`) %>%
+  kable(align = c('r', 'r', 'r', 'r'),
+        caption = "Group-Time Average Treatment Effects") %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"), 
+                font_size = 10,
+                latex_options = c("hold_position", "scale_down")) %>%
+  footnote(general = "* indicates 95% simultaneous confidence band does not cover zero",
+           general_title = "Note:",
+           footnote_as_chunk = TRUE)
+```
+
+#### 5.1.2 Overall Average Treatment Effect (Simple Aggregation)
+```{r display-baseline-results, results='asis'}
+# Calculate p-value
+z_stat <- overall_att$overall.att / overall_att$overall.se
+p_value <- 2 * (1 - pnorm(abs(z_stat)))
+
+# Format p-value
+p_text <- if(p_value < 0.001) {
+  "< 0.001***"
+} else if(p_value < 0.01) {
+  sprintf("%.3f**", p_value)
+} else if(p_value < 0.05) {
+  sprintf("%.3f*", p_value)
+} else if(p_value < 0.10) {
+  sprintf("%.3f†", p_value)
+} else {
+  sprintf("%.3f", p_value)
+}
+
+data.frame(
+  Estimate = overall_att$overall.att,
+  `Std. Error` = overall_att$overall.se,
+  `Lower CI` = overall_att$overall.att - 1.96 * overall_att$overall.se,
+  `Upper CI` = overall_att$overall.att + 1.96 * overall_att$overall.se,
+  `p-value` = p_text,
+  check.names = FALSE
+) %>%
+  kable(digits = 3,
+        align = c('r', 'r', 'r', 'r', 'c'),
+        caption = "Overall ATT: Simple Aggregation (No covariates)") %>%
+  kable_styling(bootstrap_options = "striped", 
+              full_width = FALSE,
+              latex_options = c("hold_position", "scale_down")) %>%
+  footnote(general = "*** p<0.001, ** p<0.01, * p<0.05, † p<0.10",
+           general_title = "Significance:",
+           footnote_as_chunk = TRUE)
+```
+
+#### 5.1.3 Dynamic Treatment Effects (Event Study)
+```{r display-event-study-table, results='asis'}
+# Extract event study results
+event_results <- data.frame(
+  Event_Time = event_study$egt,
+  ATT = event_study$att.egt,
+  SE = event_study$se.egt,
+  Lower_CI = event_study$att.egt - event_study$crit.val.egt * event_study$se.egt,
+  Upper_CI = event_study$att.egt + event_study$crit.val.egt * event_study$se.egt
+) %>%
+  mutate(
+    Significant = ifelse(sign(Lower_CI) == sign(Upper_CI), "*", ""),
+    Period = ifelse(Event_Time < 0, "Pre-treatment", "Post-treatment")
+  )
+
+event_results %>%
+  mutate(
+    `ATT (SE)` = sprintf("%.4f (%.4f)%s", ATT, SE, Significant),
+    `95% Conf. Band` = sprintf("[%.4f, %.4f]", Lower_CI, Upper_CI)
+  ) %>%
+  select(`Event Time` = Event_Time, `ATT (SE)`, `95% Conf. Band`, Period) %>%
+  kable(align = c('r', 'r', 'r', 'l'),
+        caption = "Dynamic Treatment Effects by Event Time") %>%
+  kable_styling(bootstrap_options = "striped", 
+              full_width = FALSE,
+              latex_options = c("hold_position", "scale_down")) %>%
+  pack_rows("Pre-treatment", 1, sum(event_results$Event_Time < 0)) %>%
+  pack_rows("Post-treatment", sum(event_results$Event_Time < 0) + 1, nrow(event_results)) %>%
+  footnote(general = "* indicates 95% simultaneous confidence band does not cover zero",
+           general_title = "Note:",
+           footnote_as_chunk = TRUE)
+```
+
+```{r plot-event-studyE, fig.cap="Event Study: Dynamic Treatment Effects"}
+ggdid(event_study,
+      title = "Dynamic Treatment Effects: No Covariates",
+      xlab = "Years Relative to Agreement",
+      ylab = "ATT (Additional Policies)") +
+  theme_minimal()
+```
+
+#### 5.1.4 Group-Level Average Treatment Effects
+```{r display-group-att, results='asis'}
+group_results <- data.frame(
+  Group    = group_att$egt,
+  ATT      = group_att$att.egt,
+  SE       = group_att$se.egt,
+  Lower_CI = group_att$att.egt - group_att$crit.val.egt * group_att$se.egt,
+  Upper_CI = group_att$att.egt + group_att$crit.val.egt * group_att$se.egt
+) %>%
+  mutate(Significant = ifelse(sign(Lower_CI) == sign(Upper_CI), "*", ""))
+
+group_results %>%
+  mutate(
+    `ATT (SE)`       = sprintf("%.4f (%.4f)%s", ATT, SE, Significant),
+    `95% Conf. Band` = sprintf("[%.4f, %.4f]", Lower_CI, Upper_CI)
+  ) %>%
+  select(`Treatment Cohort` = Group, `ATT (SE)`, `95% Conf. Band`) %>%
+  kable(align = c('r', 'r', 'r'),
+        caption = "Group-Level Average Treatment Effects") %>%
+  kable_styling(bootstrap_options = "striped",
+                full_width = FALSE,
+                latex_options = c("hold_position", "scale_down")) %>%
+  footnote(general = "* indicates 95% simultaneous confidence band does not cover zero",
+           general_title = "Note:",
+           footnote_as_chunk = TRUE)
+```
+
+```{r plot-group-att, fig.cap="Group-Level Treatment Effects (No covariate)"}
+ggdid(group_att,
+      title = "Group-Level Effects: No Covariates",
+      xlab  = "Treatment Cohort",
+      ylab  = "ATT (Additional Policies)") +
+  theme_minimal()
+```
+
+#### 5.1.5 Calendar-Time Average Treatment Effects
+```{r display-calendar-att, results='asis'}
+calendar_results <- data.frame(
+  Year     = calendar_att$egt,
+  ATT      = calendar_att$att.egt,
+  SE       = calendar_att$se.egt,
+  Lower_CI = calendar_att$att.egt - calendar_att$crit.val.egt * calendar_att$se.egt,
+  Upper_CI = calendar_att$att.egt + calendar_att$crit.val.egt * calendar_att$se.egt
+) %>%
+  mutate(Significant = ifelse(sign(Lower_CI) == sign(Upper_CI), "*", ""))
+
+calendar_results %>%
+  mutate(
+    `ATT (SE)`       = sprintf("%.4f (%.4f)%s", ATT, SE, Significant),
+    `95% Conf. Band` = sprintf("[%.4f, %.4f]", Lower_CI, Upper_CI)
+  ) %>%
+  select(`Calendar Year` = Year, `ATT (SE)`, `95% Conf. Band`) %>%
+  kable(align = c('r', 'r', 'r'),
+        caption = "Calendar-Time Average Treatment Effects") %>%
+  kable_styling(bootstrap_options = "striped",
+                full_width = FALSE,
+                latex_options = c("hold_position", "scale_down")) %>%
+  footnote(general = "* indicates 95% simultaneous confidence band does not cover zero",
+           general_title = "Note:",
+           footnote_as_chunk = TRUE)
+```
+
+```{r plot-calendar-att, fig.cap="Calendar-Time Treatment Effects (Baseline)"}
+ggdid(calendar_att,
+      title = "Calendar-Time Effects: No Covariates",
+      xlab  = "Calendar Year",
+      ylab  = "ATT (Additional Policies)") +
+  theme_minimal()
+```
+
+### 5.2 Estimation with EU Membership Control
+```{r estimate-att-eu, results='hide'}
+#############################################
+# 5.2 ESTIMATE ATT CONTROLLING FOR EU MEMBERSHIP
+#############################################
+
+set.seed(42)
+cs_results_eu <- att_gt(
+  yname         = "cumulative_policies",
+  tname         = "year",
+  idname        = "country_id",
+  gname         = "group",
+  data          = df_did,
+  xformla       = ~ eu_member_numeric,
+  control_group = "nevertreated",
+  anticipation  = 0,
+  alp           = 0.05,
+  bstrap        = TRUE,
+  biters        = 1000,
+  cband         = TRUE,
+  print_details = FALSE
+)
+
+overall_att_eu  <- aggte(cs_results_eu, type = "simple")
+event_study_eu  <- aggte(cs_results_eu, type = "dynamic")
+group_att_eu    <- aggte(cs_results_eu, type = "group")
+calendar_att_eu <- aggte(cs_results_eu, type = "calendar")
+```
+
+#### 5.2.1 Overall Average Treatment Effect (EU Membership Control)
+```{r display-eu-results, results='asis'}
+# Calculate p-value
+z_stat_eu <- overall_att_eu$overall.att / overall_att_eu$overall.se
+p_value_eu <- 2 * (1 - pnorm(abs(z_stat_eu)))
+
+# Format p-value
+p_text_eu <- if(p_value_eu < 0.001) {
+  "< 0.001***"
+} else if(p_value_eu < 0.01) {
+  sprintf("%.3f**", p_value_eu)
+} else if(p_value_eu < 0.05) {
+  sprintf("%.3f*", p_value_eu)
+} else if(p_value_eu < 0.10) {
+  sprintf("%.3f†", p_value_eu)
+} else {
+  sprintf("%.3f", p_value_eu)
+}
+
+data.frame(
+  Estimate = overall_att_eu$overall.att,
+  `Std. Error` = overall_att_eu$overall.se,
+  `Lower CI` = overall_att_eu$overall.att - 1.96 * overall_att_eu$overall.se,
+  `Upper CI` = overall_att_eu$overall.att + 1.96 * overall_att_eu$overall.se,
+  `p-value` = p_text_eu,
+  check.names = FALSE
+) %>%
+  kable(digits = 3,
+        align = c('r', 'r', 'r', 'r', 'c'),
+        caption = "Overall ATT: EU Membership Control") %>%
+  kable_styling(bootstrap_options = "striped",
+              full_width = FALSE,
+              latex_options = c("hold_position", "scale_down")) %>%
+  footnote(general = "*** p<0.001, ** p<0.01, * p<0.05, † p<0.10",
+           general_title = "Significance:",
+           footnote_as_chunk = TRUE)
+```
+
+#### 5.2.2 Dynamic Treatment Effects (Event Study)
+```{r display-eu-event-study-table, results='asis'}
+# Extract event study results
+event_results_eu <- data.frame(
+  Event_Time = event_study_eu$egt,
+  ATT = event_study_eu$att.egt,
+  SE = event_study_eu$se.egt,
+  Lower_CI = event_study_eu$att.egt - event_study_eu$crit.val.egt * event_study_eu$se.egt,
+  Upper_CI = event_study_eu$att.egt + event_study_eu$crit.val.egt * event_study_eu$se.egt
+) %>%
+  mutate(
+    Significant = ifelse(sign(Lower_CI) == sign(Upper_CI), "*", ""),
+    Period = ifelse(Event_Time < 0, "Pre-treatment", "Post-treatment")
+  )
+
+event_results_eu %>%
+  mutate(
+    `ATT (SE)` = sprintf("%.4f (%.4f)%s", ATT, SE, Significant),
+    `95% Conf. Band` = sprintf("[%.4f, %.4f]", Lower_CI, Upper_CI)
+  ) %>%
+  select(`Event Time` = Event_Time, `ATT (SE)`, `95% Conf. Band`, Period) %>%
+  kable(align = c('r', 'r', 'r', 'l'),
+        caption = "Dynamic Treatment Effects by Event Time (EU Membership Control)") %>%
+  kable_styling(bootstrap_options = "striped",
+              full_width = FALSE,
+              latex_options = c("hold_position", "scale_down")) %>%
+  pack_rows("Pre-treatment", 1, sum(event_results_eu$Event_Time < 0)) %>%
+  pack_rows("Post-treatment", sum(event_results_eu$Event_Time < 0) + 1, nrow(event_results_eu)) %>%
+  footnote(general = "* indicates 95% simultaneous confidence band does not cover zero",
+           general_title = "Note:",
+           footnote_as_chunk = TRUE)
+```
+
+```{r plot-event-study-eu, fig.cap="Event Study: Dynamic Treatment Effects with EU Membership Control"}
+ggdid(event_study_eu,
+      title = "Dynamic Treatment Effects: Controlling for EU Membership",
+      xlab = "Years Relative to Agreement",
+      ylab = "ATT (Additional Policies)") +
+  theme_minimal()
+```
+
+#### 5.2.3 Group-Level Average Treatment Effects (EU Membership Control)
+```{r display-group-att-eu, results='asis'}
+group_results_eu <- data.frame(
+  Group    = group_att_eu$egt,
+  ATT      = group_att_eu$att.egt,
+  SE       = group_att_eu$se.egt,
+  Lower_CI = group_att_eu$att.egt - group_att_eu$crit.val.egt * group_att_eu$se.egt,
+  Upper_CI = group_att_eu$att.egt + group_att_eu$crit.val.egt * group_att_eu$se.egt
+) %>%
+  mutate(Significant = ifelse(sign(Lower_CI) == sign(Upper_CI), "*", ""))
+
+group_results_eu %>%
+  mutate(
+    `ATT (SE)`       = sprintf("%.4f (%.4f)%s", ATT, SE, Significant),
+    `95% Conf. Band` = sprintf("[%.4f, %.4f]", Lower_CI, Upper_CI)
+  ) %>%
+  select(`Treatment Cohort` = Group, `ATT (SE)`, `95% Conf. Band`) %>%
+  kable(align = c('r', 'r', 'r'),
+        caption = "Group-Level Average Treatment Effects (EU Membership Control)") %>%
+  kable_styling(bootstrap_options = "striped",
+                full_width = FALSE,
+                latex_options = c("hold_position", "scale_down")) %>%
+  footnote(general = "* indicates 95% simultaneous confidence band does not cover zero",
+           general_title = "Note:",
+           footnote_as_chunk = TRUE)
+```
+
+```{r plot-group-att-eu, fig.cap="Group-Level Treatment Effects (EU Membership Control)"}
+ggdid(group_att_eu,
+      title = "Group-Level Effects: Controlling for EU Membership",
+      xlab  = "Treatment Cohort",
+      ylab  = "ATT (Additional Policies)") +
+  theme_minimal()
+```
+
+#### 5.2.4 Calendar-Time Average Treatment Effects (EU Membership Control)
+```{r display-calendar-att-eu, results='asis'}
+calendar_results_eu <- data.frame(
+  Year     = calendar_att_eu$egt,
+  ATT      = calendar_att_eu$att.egt,
+  SE       = calendar_att_eu$se.egt,
+  Lower_CI = calendar_att_eu$att.egt - calendar_att_eu$crit.val.egt * calendar_att_eu$se.egt,
+  Upper_CI = calendar_att_eu$att.egt + calendar_att_eu$crit.val.egt * calendar_att_eu$se.egt
+) %>%
+  mutate(Significant = ifelse(sign(Lower_CI) == sign(Upper_CI), "*", ""))
+
+calendar_results_eu %>%
+  mutate(
+    `ATT (SE)`       = sprintf("%.4f (%.4f)%s", ATT, SE, Significant),
+    `95% Conf. Band` = sprintf("[%.4f, %.4f]", Lower_CI, Upper_CI)
+  ) %>%
+  select(`Calendar Year` = Year, `ATT (SE)`, `95% Conf. Band`) %>%
+  kable(align = c('r', 'r', 'r'),
+        caption = "Calendar-Time Average Treatment Effects (EU Membership Control)") %>%
+  kable_styling(bootstrap_options = "striped",
+                full_width = FALSE,
+                latex_options = c("hold_position", "scale_down")) %>%
+  footnote(general = "* indicates 95% simultaneous confidence band does not cover zero",
+           general_title = "Note:",
+           footnote_as_chunk = TRUE)
+```
+
+```{r plot-calendar-att-eu, fig.cap="Calendar-Time Treatment Effects (EU Membership Control)"}
+ggdid(calendar_att_eu,
+      title = "Calendar-Time Effects: Controlling for EU Membership",
+      xlab  = "Calendar Year",
+      ylab  = "ATT (Additional Policies)") +
+  theme_minimal()
+```
+
+### 5.3 Estimation with GDP Control (2014-Frozen)
+```{r estimate-att-gdp, results='hide'}
+#############################################
+# 5.3 ESTIMATE ATT CONTROLLING FOR LOG GDP PER CAPITA
+# GDP is frozen at MIN_YEAR (2014) to avoid post-treatment bias
+#############################################
+
+# Drop rows missing the GDP covariate before estimation
+df_did_gdp <- df_did %>%
+  filter(!is.na(log_gdp_per_capita))
+
+set.seed(42)
+cs_results_gdp <- att_gt(
+  yname         = "cumulative_policies",
+  tname         = "year",
+  idname        = "country_id",
+  gname         = "group",
+  data          = df_did_gdp,
+  xformla       = ~ log_gdp_per_capita,
+  control_group = "nevertreated",
+  anticipation  = 0,
+  alp           = 0.05,
+  bstrap        = TRUE,
+  biters        = 1000,
+  cband         = TRUE,
+  print_details = FALSE
+)
+
+overall_att_gdp  <- aggte(cs_results_gdp, type = "simple")
+event_study_gdp  <- aggte(cs_results_gdp, type = "dynamic")
+group_att_gdp    <- aggte(cs_results_gdp, type = "group")
+calendar_att_gdp <- aggte(cs_results_gdp, type = "calendar")
+```
+
+#### 5.3.1 Overall Average Treatment Effect (GDP Control)
+```{r display-gdp-results, results='asis'}
+z_stat_gdp  <- overall_att_gdp$overall.att / overall_att_gdp$overall.se
+p_value_gdp <- 2 * (1 - pnorm(abs(z_stat_gdp)))
+
+p_text_gdp <- if(p_value_gdp < 0.001) {
+  "< 0.001***"
+} else if(p_value_gdp < 0.01) {
+  sprintf("%.3f**", p_value_gdp)
+} else if(p_value_gdp < 0.05) {
+  sprintf("%.3f*", p_value_gdp)
+} else if(p_value_gdp < 0.10) {
+  sprintf("%.3f†", p_value_gdp)
+} else {
+  sprintf("%.3f", p_value_gdp)
+}
+
+data.frame(
+  Estimate     = overall_att_gdp$overall.att,
+  `Std. Error` = overall_att_gdp$overall.se,
+  `Lower CI`   = overall_att_gdp$overall.att - 1.96 * overall_att_gdp$overall.se,
+  `Upper CI`   = overall_att_gdp$overall.att + 1.96 * overall_att_gdp$overall.se,
+  `p-value`    = p_text_gdp,
+  check.names  = FALSE
+) %>%
+  kable(digits = 3,
+        align = c('r', 'r', 'r', 'r', 'c'),
+        caption = "Overall ATT: GDP Control") %>%
+  kable_styling(bootstrap_options = "striped",
+                full_width = FALSE,
+                latex_options = c("hold_position", "scale_down")) %>%
+  footnote(general = "*** p<0.001, ** p<0.01, * p<0.05, † p<0.10. GDP frozen at 2014 baseline.",
+           general_title = "Significance:",
+           footnote_as_chunk = TRUE)
+```
+
+#### 5.3.2 Dynamic Treatment Effects — Event Study (GDP Control)
+```{r display-gdp-event-study-table, results='asis'}
+event_results_gdp <- data.frame(
+  Event_Time = event_study_gdp$egt,
+  ATT        = event_study_gdp$att.egt,
+  SE         = event_study_gdp$se.egt,
+  Lower_CI   = event_study_gdp$att.egt - event_study_gdp$crit.val.egt * event_study_gdp$se.egt,
+  Upper_CI   = event_study_gdp$att.egt + event_study_gdp$crit.val.egt * event_study_gdp$se.egt
+) %>%
+  mutate(
+    Significant = ifelse(sign(Lower_CI) == sign(Upper_CI), "*", ""),
+    Period      = ifelse(Event_Time < 0, "Pre-treatment", "Post-treatment")
+  )
+
+event_results_gdp %>%
+  mutate(
+    `ATT (SE)`       = sprintf("%.4f (%.4f)%s", ATT, SE, Significant),
+    `95% Conf. Band` = sprintf("[%.4f, %.4f]", Lower_CI, Upper_CI)
+  ) %>%
+  select(`Event Time` = Event_Time, `ATT (SE)`, `95% Conf. Band`, Period) %>%
+  kable(align = c('r', 'r', 'r', 'l'),
+        caption = "Dynamic Treatment Effects by Event Time (GDP Control)") %>%
+  kable_styling(bootstrap_options = "striped",
+                full_width = FALSE,
+                latex_options = c("hold_position", "scale_down")) %>%
+  pack_rows("Pre-treatment",  1, sum(event_results_gdp$Event_Time < 0)) %>%
+  pack_rows("Post-treatment", sum(event_results_gdp$Event_Time < 0) + 1, nrow(event_results_gdp)) %>%
+  footnote(general = "* indicates 95% simultaneous confidence band does not cover zero",
+           general_title = "Note:",
+           footnote_as_chunk = TRUE)
+```
+
+```{r plot-event-study-gdp, fig.cap="Event Study: Dynamic Treatment Effects with GDP Control"}
+ggdid(event_study_gdp,
+      title = "Dynamic Effects: Controlling for GDP per Capita (2014)",
+      xlab  = "Years Relative to Agreement",
+      ylab  = "ATT (Additional Policies)") +
+  theme_minimal()
+```
+
+#### 5.3.3 Group-Level Average Treatment Effects (GDP Control)
+```{r display-group-att-gdp, results='asis'}
+group_results_gdp <- data.frame(
+  Group    = group_att_gdp$egt,
+  ATT      = group_att_gdp$att.egt,
+  SE       = group_att_gdp$se.egt,
+  Lower_CI = group_att_gdp$att.egt - group_att_gdp$crit.val.egt * group_att_gdp$se.egt,
+  Upper_CI = group_att_gdp$att.egt + group_att_gdp$crit.val.egt * group_att_gdp$se.egt
+) %>%
+  mutate(Significant = ifelse(sign(Lower_CI) == sign(Upper_CI), "*", ""))
+
+group_results_gdp %>%
+  mutate(
+    `ATT (SE)`       = sprintf("%.4f (%.4f)%s", ATT, SE, Significant),
+    `95% Conf. Band` = sprintf("[%.4f, %.4f]", Lower_CI, Upper_CI)
+  ) %>%
+  select(`Treatment Cohort` = Group, `ATT (SE)`, `95% Conf. Band`) %>%
+  kable(align = c('r', 'r', 'r'),
+        caption = "Group-Level Average Treatment Effects (GDP Control)") %>%
+  kable_styling(bootstrap_options = "striped",
+                full_width = FALSE,
+                latex_options = c("hold_position", "scale_down")) %>%
+  footnote(general = "* indicates 95% simultaneous confidence band does not cover zero",
+           general_title = "Note:",
+           footnote_as_chunk = TRUE)
+```
+
+```{r plot-group-att-gdp, fig.cap="Group-Level Treatment Effects (GDP Control)"}
+ggdid(group_att_gdp,
+      title = "Group-Level Effects: Controlling for GDP per Capita (2014)",
+      xlab  = "Treatment Cohort",
+      ylab  = "ATT (Additional Policies)") +
+  theme_minimal()
+```
+
+#### 5.3.4 Calendar-Time Average Treatment Effects (GDP Control)
+```{r display-calendar-att-gdp, results='asis'}
+calendar_results_gdp <- data.frame(
+  Year     = calendar_att_gdp$egt,
+  ATT      = calendar_att_gdp$att.egt,
+  SE       = calendar_att_gdp$se.egt,
+  Lower_CI = calendar_att_gdp$att.egt - calendar_att_gdp$crit.val.egt * calendar_att_gdp$se.egt,
+  Upper_CI = calendar_att_gdp$att.egt + calendar_att_gdp$crit.val.egt * calendar_att_gdp$se.egt
+) %>%
+  mutate(Significant = ifelse(sign(Lower_CI) == sign(Upper_CI), "*", ""))
+
+calendar_results_gdp %>%
+  mutate(
+    `ATT (SE)`       = sprintf("%.4f (%.4f)%s", ATT, SE, Significant),
+    `95% Conf. Band` = sprintf("[%.4f, %.4f]", Lower_CI, Upper_CI)
+  ) %>%
+  select(`Calendar Year` = Year, `ATT (SE)`, `95% Conf. Band`) %>%
+  kable(align = c('r', 'r', 'r'),
+        caption = "Calendar-Time Average Treatment Effects (GDP Control)") %>%
+  kable_styling(bootstrap_options = "striped",
+                full_width = FALSE,
+                latex_options = c("hold_position", "scale_down")) %>%
+  footnote(general = "* indicates 95% simultaneous confidence band does not cover zero",
+           general_title = "Note:",
+           footnote_as_chunk = TRUE)
+```
+
+```{r plot-calendar-att-gdp, fig.cap="Calendar-Time Treatment Effects (GDP Control)"}
+ggdid(calendar_att_gdp,
+      title = "Calendar-Time Effects: Controlling for GDP per Capita (2014)",
+      xlab  = "Calendar Year",
+      ylab  = "ATT (Additional Policies)") +
+  theme_minimal()
+```
+
+```{r export-all, include=FALSE, eval=TRUE}
+#############################################
+# EXPORT ALL FIGURES AND TABLES AS PNG
+#############################################
+dir.create("exports", showWarnings = FALSE)
+
+# ---- DESCRIPTIVE STATISTICS ----
+
+ggsave(
+  "exports/fig_desc_policy_trends.png",
+  plot  = plot_desc_trends,
+  width = 6.5, height = 4.5, dpi = 300
+)
+
+desc_trends %>%
+  select(year, `Treatment Group`, Mean) %>%
+  pivot_wider(names_from = year, values_from = Mean) %>%
+  kable(digits = 2,
+        caption = "Mean Cumulative Hydrogen Policies by Year and Treatment Group") %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"),
+                font_size = 10, full_width = FALSE) %>%
+  footnote(
+    general = paste0(
+      "N = ", n_treated_desc, " treated countries; ",
+      "N = ", n_control_desc, " never-treated countries. ",
+      "Values are mean cumulative policy counts per country within each group."
+    ),
+    general_title = "Note:",
+    footnote_as_chunk = TRUE
+  ) %>%
+  save_kable("exports/tbl_desc_policy_trends.png", zoom = 2)
+
+top10_panel %>%
+  kable(digits = 0,
+        align  = c("l", "l", rep("r", MAX_YEAR - MIN_YEAR + 1)),
+        caption = paste0(
+          "Top 10 Countries by Cumulative Hydrogen Policies (",
+          MIN_YEAR, "\u2013", MAX_YEAR, ")"
+        )) %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"),
+                font_size = 10, full_width = FALSE) %>%
+  footnote(
+    general = paste0(
+      "Countries ranked by cumulative policy count as of ", MAX_YEAR, ". ",
+      "Values show the stock of cumulative hydrogen policies per country for each year."
+    ),
+    general_title = "Note:",
+    footnote_as_chunk = TRUE
+  ) %>%
+  save_kable("exports/tbl_desc_top10.png", zoom = 2)
+
+# ---- FIGURES ----
+
+ggsave(
+  "exports/fig1_event_study_unconditional.png",
+  plot = ggdid(event_study,
+               title = "Dynamic Effects: No Covariates",
+               xlab  = "Years Relative to Agreement",
+               ylab  = "ATT (Additional Policies)") + theme_minimal(),
+  width = 6.5, height = 4.5, dpi = 300
+)
+
+ggsave(
+  "exports/fig2_event_study_eu_conditional.png",
+  plot = ggdid(event_study_eu,
+               title = "Dynamic Effects: Controlling for EU Membership",
+               xlab  = "Years Relative to Agreement",
+               ylab  = "ATT (Additional Policies)") + theme_minimal(),
+  width = 6.5, height = 4.5, dpi = 300
+)
+
+# ---- TABLES: SECTION 3 DIAGNOSTICS ----
+
+data_structure %>%
+  kable(col.names = c("", ""), caption = "Data Structure") %>%
+  kable_styling(bootstrap_options = "striped", full_width = FALSE) %>%
+  save_kable("exports/tbl01_data_structure.png", zoom = 2)
+
+treatment_summary %>%
+  kable(digits = 1,
+        col.names = c("Status", "N", "Percent (%)"),
+        align = c("l", "r", "r"),
+        caption = "Sample Composition") %>%
+  kable_styling(bootstrap_options = "striped", full_width = FALSE) %>%
+  save_kable("exports/tbl02_sample_composition.png", zoom = 2)
+
+treatment_timing %>%
+  kable(digits = 1,
+        col.names = c("Treatment Year", "N Countries", "Years of Follow-up", "Percent (%)"),
+        align = c("r", "r", "r", "r"),
+        caption = "Treatment Timing by Cohort") %>%
+  kable_styling(bootstrap_options = "striped", full_width = FALSE) %>%
+  save_kable("exports/tbl03_treatment_timing.png", zoom = 2)
+
+missing_summary %>%
+  kable(digits = 1,
+        col.names = c("Total Obs", "Missing Policies (%)"),
+        caption = "Missing Data Summary") %>%
+  kable_styling(bootstrap_options = "striped", full_width = FALSE) %>%
+  save_kable("exports/tbl04_missing_data.png", zoom = 2)
+
+validation_checks %>%
+  kable(align = c("l", "c"), caption = "Validation Summary") %>%
+  kable_styling(bootstrap_options = "striped", full_width = FALSE) %>%
+  save_kable("exports/tbl05_validation.png", zoom = 2)
+
+# ---- TABLES: SECTION 5.1 BASELINE ----
+
+gt_results %>%
+  mutate(
+    `ATT (SE)`       = sprintf("%.4f (%.4f)%s", ATT, SE, Significant),
+    `95% Conf. Band` = sprintf("[%.4f, %.4f]", Lower_CI, Upper_CI)
+  ) %>%
+  select(Group, Time, `ATT (SE)`, `95% Conf. Band`) %>%
+  kable(align = c("r", "r", "r", "r"),
+        caption = "Group-Time Average Treatment Effects") %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"),
+                font_size = 10, full_width = FALSE) %>%
+  footnote(general = "* indicates 95% simultaneous confidence band does not cover zero",
+           general_title = "Note:", footnote_as_chunk = TRUE) %>%
+  save_kable("exports/tbl06_group_time_att.png", zoom = 2)
+
+data.frame(
+  Estimate     = overall_att$overall.att,
+  `Std. Error` = overall_att$overall.se,
+  `Lower CI`   = overall_att$overall.att - 1.96 * overall_att$overall.se,
+  `Upper CI`   = overall_att$overall.att + 1.96 * overall_att$overall.se,
+  `p-value`    = p_text,
+  check.names  = FALSE
+) %>%
+  kable(digits = 3, align = c("r", "r", "r", "r", "c"),
+        caption = "Overall ATT: Simple Aggregation (No covariates)") %>%
+  kable_styling(bootstrap_options = "striped", full_width = FALSE) %>%
+  footnote(general = "*** p<0.001, ** p<0.01, * p<0.05, † p<0.10",
+           general_title = "Significance:", footnote_as_chunk = TRUE) %>%
+  save_kable("exports/tbl07_overall_att_baseline.png", zoom = 2)
+
+event_results %>%
+  mutate(
+    `ATT (SE)`       = sprintf("%.4f (%.4f)%s", ATT, SE, Significant),
+    `95% Conf. Band` = sprintf("[%.4f, %.4f]", Lower_CI, Upper_CI)
+  ) %>%
+  select(`Event Time` = Event_Time, `ATT (SE)`, `95% Conf. Band`, Period) %>%
+  kable(align = c("r", "r", "r", "l"),
+        caption = "Dynamic Treatment Effects by Event Time (No covariates)") %>%
+  kable_styling(bootstrap_options = "striped", full_width = FALSE) %>%
+  pack_rows("Pre-treatment",  1, sum(event_results$Event_Time < 0)) %>%
+  pack_rows("Post-treatment", sum(event_results$Event_Time < 0) + 1, nrow(event_results)) %>%
+  footnote(general = "* indicates 95% simultaneous confidence band does not cover zero",
+           general_title = "Note:", footnote_as_chunk = TRUE) %>%
+  save_kable("exports/tbl08_event_study_baseline.png", zoom = 2)
+
+# ---- TABLES: SECTION 5.2 EU MEMBERSHIP ----
+
+data.frame(
+  Estimate     = overall_att_eu$overall.att,
+  `Std. Error` = overall_att_eu$overall.se,
+  `Lower CI`   = overall_att_eu$overall.att - 1.96 * overall_att_eu$overall.se,
+  `Upper CI`   = overall_att_eu$overall.att + 1.96 * overall_att_eu$overall.se,
+  `p-value`    = p_text_eu,
+  check.names  = FALSE
+) %>%
+  kable(digits = 3, align = c("r", "r", "r", "r", "c"),
+        caption = "Overall ATT: EU Membership Control") %>%
+  kable_styling(bootstrap_options = "striped", full_width = FALSE) %>%
+  footnote(general = "*** p<0.001, ** p<0.01, * p<0.05, † p<0.10",
+           general_title = "Significance:", footnote_as_chunk = TRUE) %>%
+  save_kable("exports/tbl09_overall_att_eu.png", zoom = 2)
+
+event_results_eu %>%
+  mutate(
+    `ATT (SE)`       = sprintf("%.4f (%.4f)%s", ATT, SE, Significant),
+    `95% Conf. Band` = sprintf("[%.4f, %.4f]", Lower_CI, Upper_CI)
+  ) %>%
+  select(`Event Time` = Event_Time, `ATT (SE)`, `95% Conf. Band`, Period) %>%
+  kable(align = c("r", "r", "r", "l"),
+        caption = "Dynamic Treatment Effects by Event Time (EU Membership Control)") %>%
+  kable_styling(bootstrap_options = "striped", full_width = FALSE) %>%
+  pack_rows("Pre-treatment",  1, sum(event_results_eu$Event_Time < 0)) %>%
+  pack_rows("Post-treatment", sum(event_results_eu$Event_Time < 0) + 1, nrow(event_results_eu)) %>%
+  footnote(general = "* indicates 95% simultaneous confidence band does not cover zero",
+           general_title = "Note:", footnote_as_chunk = TRUE) %>%
+  save_kable("exports/tbl10_event_study_eu.png", zoom = 2)
+
+# ---- FIGURES: SECTION 5.1 GROUP & CALENDAR ----
+
+ggsave(
+  "exports/fig3_group_att_unconditional.png",
+  plot = ggdid(group_att,
+               title = "Group-Level Effects: No Covariates",
+               xlab  = "Treatment Cohort",
+               ylab  = "ATT (Additional Policies)") + theme_minimal(),
+  width = 6.5, height = 4.5, dpi = 300
+)
+
+ggsave(
+  "exports/fig4_calendar_att_unconditional.png",
+  plot = ggdid(calendar_att,
+               title = "Calendar-Time Effects: No Covariates",
+               xlab  = "Calendar Year",
+               ylab  = "ATT (Additional Policies)") + theme_minimal(),
+  width = 6.5, height = 4.5, dpi = 300
+)
+
+# ---- FIGURES: SECTION 5.2 EU GROUP & CALENDAR ----
+
+ggsave(
+  "exports/fig5_group_att_eu.png",
+  plot = ggdid(group_att_eu,
+               title = "Group-Level Effects: Controlling for EU Membership",
+               xlab  = "Treatment Cohort",
+               ylab  = "ATT (Additional Policies)") + theme_minimal(),
+  width = 6.5, height = 4.5, dpi = 300
+)
+
+ggsave(
+  "exports/fig6_calendar_att_eu.png",
+  plot = ggdid(calendar_att_eu,
+               title = "Calendar-Time Effects: Controlling for EU Membership",
+               xlab  = "Calendar Year",
+               ylab  = "ATT (Additional Policies)") + theme_minimal(),
+  width = 6.5, height = 4.5, dpi = 300
+)
+
+# ---- FIGURES: SECTION 4.3 GDP ----
+
+ggsave(
+  "exports/fig7_event_study_gdp.png",
+  plot = ggdid(event_study_gdp,
+               title = "Dynamic Effects: Controlling for log GDP per Capita (2014)",
+               xlab  = "Years Relative to Agreement",
+               ylab  = "ATT (Additional Policies)") + theme_minimal(),
+  width = 6.5, height = 4.5, dpi = 300
+)
+
+ggsave(
+  "exports/fig8_group_att_gdp.png",
+  plot = ggdid(group_att_gdp,
+               title = "Group-Level Effects: Controlling for log GDP per Capita (2014)",
+               xlab  = "Treatment Cohort",
+               ylab  = "ATT (Additional Policies)") + theme_minimal(),
+  width = 6.5, height = 4.5, dpi = 300
+)
+
+ggsave(
+  "exports/fig9_calendar_att_gdp.png",
+  plot = ggdid(calendar_att_gdp,
+               title = "Calendar-Time Effects: Controlling for log GDP per Capita (2014)",
+               xlab  = "Calendar Year",
+               ylab  = "ATT (Additional Policies)") + theme_minimal(),
+  width = 6.5, height = 4.5, dpi = 300
+)
+
+# ---- TABLES: DIAGNOSTICS (NEW) ----
+
+eu_by_treatment %>%
+  kable(digits = 1,
+        col.names = c("Treatment Status", "EU Status", "N", "Total in Group", "Percent (%)"),
+        align = c("l", "l", "r", "r", "r"),
+        caption = "EU Membership by Treatment Status") %>%
+  kable_styling(bootstrap_options = "striped", full_width = FALSE) %>%
+  footnote(general = "Shows whether EU membership is balanced across treated and never-treated groups.",
+           general_title = "Note:", footnote_as_chunk = TRUE) %>%
+  save_kable("exports/tbl_diag_eu_balance.png", zoom = 2)
+
+gdp_missing_summary %>%
+  kable(digits = 1,
+        col.names = c("Treatment Status", "N Countries", "N Missing GDP", "Missing (%)"),
+        align = c("l", "r", "r", "r"),
+        caption = "GDP Data Availability by Treatment Status") %>%
+  kable_styling(bootstrap_options = "striped", full_width = FALSE) %>%
+  footnote(general = "Countries missing GDP (2014-frozen) are excluded from the Section 4.3 GDP model.",
+           general_title = "Note:", footnote_as_chunk = TRUE) %>%
+  save_kable("exports/tbl_diag_gdp_missing.png", zoom = 2)
+
+if (n_gdp_dropped > 0) {
+  gdp_dropped_countries %>%
+    kable(align = c("l", "l"),
+          caption = paste0("Countries Dropped from GDP Model (N = ", n_gdp_dropped, ")")) %>%
+    kable_styling(bootstrap_options = "striped", full_width = FALSE) %>%
+    save_kable("exports/tbl_diag_gdp_dropped.png", zoom = 2)
+}
+
+# ---- TABLES: SECTION 4.1 GROUP & CALENDAR ----
+
+group_results %>%
+  mutate(
+    `ATT (SE)`       = sprintf("%.4f (%.4f)%s", ATT, SE, Significant),
+    `95% Conf. Band` = sprintf("[%.4f, %.4f]", Lower_CI, Upper_CI)
+  ) %>%
+  select(`Treatment Cohort` = Group, `ATT (SE)`, `95% Conf. Band`) %>%
+  kable(align = c("r", "r", "r"),
+        caption = "Group-Level Average Treatment Effects") %>%
+  kable_styling(bootstrap_options = "striped", full_width = FALSE) %>%
+  footnote(general = "* indicates 95% simultaneous confidence band does not cover zero",
+           general_title = "Note:", footnote_as_chunk = TRUE) %>%
+  save_kable("exports/tbl11_group_att_baseline.png", zoom = 2)
+
+calendar_results %>%
+  mutate(
+    `ATT (SE)`       = sprintf("%.4f (%.4f)%s", ATT, SE, Significant),
+    `95% Conf. Band` = sprintf("[%.4f, %.4f]", Lower_CI, Upper_CI)
+  ) %>%
+  select(`Calendar Year` = Year, `ATT (SE)`, `95% Conf. Band`) %>%
+  kable(align = c("r", "r", "r"),
+        caption = "Calendar-Time Average Treatment Effects") %>%
+  kable_styling(bootstrap_options = "striped", full_width = FALSE) %>%
+  footnote(general = "* indicates 95% simultaneous confidence band does not cover zero",
+           general_title = "Note:", footnote_as_chunk = TRUE) %>%
+  save_kable("exports/tbl12_calendar_att_baseline.png", zoom = 2)
+
+# ---- TABLES: SECTION 4.2 EU GROUP & CALENDAR ----
+
+group_results_eu %>%
+  mutate(
+    `ATT (SE)`       = sprintf("%.4f (%.4f)%s", ATT, SE, Significant),
+    `95% Conf. Band` = sprintf("[%.4f, %.4f]", Lower_CI, Upper_CI)
+  ) %>%
+  select(`Treatment Cohort` = Group, `ATT (SE)`, `95% Conf. Band`) %>%
+  kable(align = c("r", "r", "r"),
+        caption = "Group-Level Average Treatment Effects (EU Membership Control)") %>%
+  kable_styling(bootstrap_options = "striped", full_width = FALSE) %>%
+  footnote(general = "* indicates 95% simultaneous confidence band does not cover zero",
+           general_title = "Note:", footnote_as_chunk = TRUE) %>%
+  save_kable("exports/tbl13_group_att_eu.png", zoom = 2)
+
+calendar_results_eu %>%
+  mutate(
+    `ATT (SE)`       = sprintf("%.4f (%.4f)%s", ATT, SE, Significant),
+    `95% Conf. Band` = sprintf("[%.4f, %.4f]", Lower_CI, Upper_CI)
+  ) %>%
+  select(`Calendar Year` = Year, `ATT (SE)`, `95% Conf. Band`) %>%
+  kable(align = c("r", "r", "r"),
+        caption = "Calendar-Time Average Treatment Effects (EU Membership Control)") %>%
+  kable_styling(bootstrap_options = "striped", full_width = FALSE) %>%
+  footnote(general = "* indicates 95% simultaneous confidence band does not cover zero",
+           general_title = "Note:", footnote_as_chunk = TRUE) %>%
+  save_kable("exports/tbl14_calendar_att_eu.png", zoom = 2)
+
+# ---- TABLES: SECTION 5.3 GDP ----
+
+data.frame(
+  Estimate     = overall_att_gdp$overall.att,
+  `Std. Error` = overall_att_gdp$overall.se,
+  `Lower CI`   = overall_att_gdp$overall.att - 1.96 * overall_att_gdp$overall.se,
+  `Upper CI`   = overall_att_gdp$overall.att + 1.96 * overall_att_gdp$overall.se,
+  `p-value`    = p_text_gdp,
+  check.names  = FALSE
+) %>%
+  kable(digits = 3, align = c("r", "r", "r", "r", "c"),
+        caption = "Overall ATT: GDP Control") %>%
+  kable_styling(bootstrap_options = "striped", full_width = FALSE) %>%
+  footnote(general = "*** p<0.001, ** p<0.01, * p<0.05, † p<0.10. GDP frozen at 2014 baseline.",
+           general_title = "Significance:", footnote_as_chunk = TRUE) %>%
+  save_kable("exports/tbl15_overall_att_gdp.png", zoom = 2)
+
+event_results_gdp %>%
+  mutate(
+    `ATT (SE)`       = sprintf("%.4f (%.4f)%s", ATT, SE, Significant),
+    `95% Conf. Band` = sprintf("[%.4f, %.4f]", Lower_CI, Upper_CI)
+  ) %>%
+  select(`Event Time` = Event_Time, `ATT (SE)`, `95% Conf. Band`, Period) %>%
+  kable(align = c("r", "r", "r", "l"),
+        caption = "Dynamic Treatment Effects by Event Time (GDP Control)") %>%
+  kable_styling(bootstrap_options = "striped", full_width = FALSE) %>%
+  pack_rows("Pre-treatment",  1, sum(event_results_gdp$Event_Time < 0)) %>%
+  pack_rows("Post-treatment", sum(event_results_gdp$Event_Time < 0) + 1, nrow(event_results_gdp)) %>%
+  footnote(general = "* indicates 95% simultaneous confidence band does not cover zero",
+           general_title = "Note:", footnote_as_chunk = TRUE) %>%
+  save_kable("exports/tbl16_event_study_gdp.png", zoom = 2)
+
+group_results_gdp %>%
+  mutate(
+    `ATT (SE)`       = sprintf("%.4f (%.4f)%s", ATT, SE, Significant),
+    `95% Conf. Band` = sprintf("[%.4f, %.4f]", Lower_CI, Upper_CI)
+  ) %>%
+  select(`Treatment Cohort` = Group, `ATT (SE)`, `95% Conf. Band`) %>%
+  kable(align = c("r", "r", "r"),
+        caption = "Group-Level Average Treatment Effects (GDP Control)") %>%
+  kable_styling(bootstrap_options = "striped", full_width = FALSE) %>%
+  footnote(general = "* indicates 95% simultaneous confidence band does not cover zero",
+           general_title = "Note:", footnote_as_chunk = TRUE) %>%
+  save_kable("exports/tbl17_group_att_gdp.png", zoom = 2)
+
+calendar_results_gdp %>%
+  mutate(
+    `ATT (SE)`       = sprintf("%.4f (%.4f)%s", ATT, SE, Significant),
+    `95% Conf. Band` = sprintf("[%.4f, %.4f]", Lower_CI, Upper_CI)
+  ) %>%
+  select(`Calendar Year` = Year, `ATT (SE)`, `95% Conf. Band`) %>%
+  kable(align = c("r", "r", "r"),
+        caption = "Calendar-Time Average Treatment Effects (GDP Control)") %>%
+  kable_styling(bootstrap_options = "striped", full_width = FALSE) %>%
+  footnote(general = "* indicates 95% simultaneous confidence band does not cover zero",
+           general_title = "Note:", footnote_as_chunk = TRUE) %>%
+  save_kable("exports/tbl18_calendar_att_gdp.png", zoom = 2)
+```
